@@ -31,6 +31,10 @@ If you already created the database before the savings feature was added, run
 If you already created the database before the credit card totals feature was
 added, run `supabase/add-credit-cards.sql` once in the Supabase SQL Editor.
 
+If you already created the database before month-versioned direct debits were
+added, run `supabase/add-direct-debit-versions.sql` once in the Supabase SQL
+Editor before deploying the matching application code.
+
 The app does not provide sign-up. Users must be created in Supabase Auth, and access is granted only when the email exists in `public.authorized_users`.
 
 ## 3. Security Model
@@ -40,7 +44,8 @@ The app does not provide sign-up. Users must be created in Supabase Auth, and ac
 - `public.authorized_users` is service-managed and hidden from normal clients by RLS.
 - All finance tables require `public.app_is_authorized()` for reads and writes.
 - Inserts, updates, and deletes on finance tables write to `public.actions`.
-- Closed months are locked by database triggers for budgets, income, and expenses.
+- Closed months are locked by database triggers for all month-specific records,
+  including direct debit versions and enabled states.
 
 ## 4. Vercel Deployment
 
@@ -61,7 +66,11 @@ The schema attempts to add the finance tables to the `supabase_realtime` publica
 - `budgets`
 - `additional_income`
 - `direct_debits`
+- `direct_debit_month_statuses`
+- `direct_debit_versions`
 - `expenses`
+- `savings`
+- `credit_card_totals`
 - `notes`
 - `monthly_summaries`
 

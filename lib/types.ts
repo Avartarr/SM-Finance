@@ -63,6 +63,20 @@ export type DirectDebitMonthStatus = {
   updated_at: string;
 };
 
+export type DirectDebitVersion = {
+  id: string;
+  month_id: string;
+  direct_debit_id: string;
+  name: string;
+  amount: number;
+  category: string;
+  is_available: boolean;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
 export type Expense = {
   id: string;
   month_id: string;
@@ -146,6 +160,7 @@ export type Database = {
       additional_income: Table<AdditionalIncome>;
       direct_debits: Table<DirectDebit>;
       direct_debit_month_statuses: Table<DirectDebitMonthStatus>;
+      direct_debit_versions: Table<DirectDebitVersion>;
       expenses: Table<Expense>;
       savings: Table<Saving>;
       credit_card_totals: Table<CreditCardTotal>;

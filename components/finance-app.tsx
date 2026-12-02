@@ -22,6 +22,7 @@ import {
   type CreditCardTotal,
   type DirectDebit,
   type DirectDebitMonthStatus,
+  type DirectDebitVersion,
   type Expense,
   type Month,
   type MonthlySummary,
@@ -106,6 +107,40 @@ function readRememberedMonth() {
   return window.sessionStorage.getItem(SELECTED_MONTH_STORAGE_KEY) ?? "";
 }
 
+function resolveDirectDebitsForMonth(
+  month: Month | undefined,
+  months: Month[],
+  directDebits: DirectDebit[],
+  versions: DirectDebitVersion[],
+) {
+  if (!month) return [];
+
+  const monthStarts = new Map(months.map((item) => [item.id, item.month_start]));
+
+  return directDebits.flatMap((debit) => {
+    const debitVersions = versions.filter((version) => version.direct_debit_id === debit.id);
+    const effectiveVersion = debitVersions
+      .filter((version) => (monthStarts.get(version.month_id) ?? "") <= month.month_start)
+      .sort((left, right) =>
+        (monthStarts.get(right.month_id) ?? "").localeCompare(
+          monthStarts.get(left.month_id) ?? "",
+        ),
+      )[0];
+
+    if (!effectiveVersion) return [];
+    if (!effectiveVersion.is_available) return [];
+
+    return [
+      {
+        ...debit,
+        name: effectiveVersion.name,
+        amount: effectiveVersion.amount,
+        category: effectiveVersion.category,
+      },
+    ];
+  });
+}
+
 export function FinanceApp({ view }: { view: View }) {
   const supabase = useMemo(() => createClient(), []);
   const searchParams = useSearchParams();
@@ -114,6 +149,7 @@ export function FinanceApp({ view }: { view: View }) {
   const [income, setIncome] = useState<AdditionalIncome[]>([]);
   const [directDebits, setDirectDebits] = useState<DirectDebit[]>([]);
   const [debitMonthStatuses, setDebitMonthStatuses] = useState<DirectDebitMonthStatus[]>([]);
+  const [directDebitVersions, setDirectDebitVersions] = useState<DirectDebitVersion[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [savings, setSavings] = useState<Saving[]>([]);
   const [creditCardTotals, setCreditCardTotals] = useState<CreditCardTotal[]>([]);
@@ -147,8 +183,11 @@ export function FinanceApp({ view }: { view: View }) {
   );
   const isClosed = selectedMonth?.status === "closed";
   const monthlyDebitStatusMode = usesMonthlyDirectDebits(selectedMonth);
+  const selectedDirectDebits = useMemo(
+    () => resolveDirectDebitsForMonth(selectedMonth, months, directDebits, directDebitVersions),
+    [directDebitVersions, directDebits, months, selectedMonth],
+  );
   const isDebitEnabledForMonth = (debit: DirectDebit, month = selectedMonth) => {
-    if (!debit.is_active) return false;
     if (!usesMonthlyDirectDebits(month)) return debit.is_active;
     return debitMonthStatuses.some(
       (status) =>
@@ -157,7 +196,7 @@ export function FinanceApp({ view }: { view: View }) {
         status.is_enabled,
     );
   };
-  const activeDebits = directDebits.filter((debit) => isDebitEnabledForMonth(debit));
+  const activeDebits = selectedDirectDebits.filter((debit) => isDebitEnabledForMonth(debit));
 
   const totals = useMemo(() => {
     if (!selectedMonth) return emptyTotals;
@@ -194,6 +233,7 @@ export function FinanceApp({ view }: { view: View }) {
       incomeResult,
       debitsResult,
       debitStatusesResult,
+      debitVersionsResult,
       expensesResult,
       savingsResult,
       creditCardsResult,
@@ -205,6 +245,7 @@ export function FinanceApp({ view }: { view: View }) {
       supabase.from("additional_income").select("*").order("date", { ascending: false }),
       supabase.from("direct_debits").select("*").order("created_at", { ascending: true }),
       supabase.from("direct_debit_month_statuses").select("*"),
+      supabase.from("direct_debit_versions").select("*"),
       supabase.from("expenses").select("*").order("date", { ascending: false }),
       supabase.from("savings").select("*").order("date", { ascending: false }),
       supabase.from("credit_card_totals").select("*"),
@@ -218,6 +259,7 @@ export function FinanceApp({ view }: { view: View }) {
       incomeResult.error ||
       debitsResult.error ||
       optionalTableError(debitStatusesResult.error) ||
+      debitVersionsResult.error ||
       expensesResult.error ||
       optionalTableError(savingsResult.error) ||
       optionalTableError(creditCardsResult.error) ||
@@ -261,6 +303,7 @@ export function FinanceApp({ view }: { view: View }) {
     setDebitMonthStatuses(
       debitStatusesResult.error ? [] : ((debitStatusesResult.data ?? []) as DirectDebitMonthStatus[]),
     );
+    setDirectDebitVersions((debitVersionsResult.data ?? []) as DirectDebitVersion[]);
     setExpenses((expensesResult.data ?? []) as Expense[]);
     setSavings(savingsResult.error ? [] : ((savingsResult.data ?? []) as Saving[]));
     setCreditCardTotals(
@@ -301,6 +344,11 @@ export function FinanceApp({ view }: { view: View }) {
         { event: "*", schema: "public", table: "direct_debit_month_statuses" },
         () => loadData(),
       )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "direct_debit_versions" },
+        () => loadData(),
+      )
       .on("postgres_changes", { event: "*", schema: "public", table: "expenses" }, () => loadData())
       .on("postgres_changes", { event: "*", schema: "public", table: "savings" }, () => loadData())
       .on(
@@ -325,6 +373,11 @@ export function FinanceApp({ view }: { view: View }) {
 
   useEffect(() => {
     if (selectedMonthId) rememberSelectedMonth(selectedMonthId);
+  }, [selectedMonthId]);
+
+  useEffect(() => {
+    setEditingDebit(null);
+    setDeleteDraft(null);
   }, [selectedMonthId]);
 
   async function withSave(action: () => Promise<void>) {
@@ -505,6 +558,53 @@ export function FinanceApp({ view }: { view: View }) {
   async function deleteRow() {
     if (!deleteDraft) return;
     const { table, id } = deleteDraft;
+
+    if (table === "direct_debits") {
+      const month = requireOpenMonth();
+      const debit = selectedDirectDebits.find((item) => item.id === id);
+      if (!debit) throw new Error("This direct debit is not available in the selected month.");
+
+      const affectedMonthIds = months
+        .filter((item) => item.status === "open" && item.month_start >= month.month_start)
+        .map((item) => item.id);
+      const futureOpenMonthIds = months
+        .filter((item) => item.status === "open" && item.month_start > month.month_start)
+        .map((item) => item.id);
+
+      await withSave(async () => {
+        const { error: versionError } = await supabase.from("direct_debit_versions").upsert(
+          {
+            month_id: month.id,
+            direct_debit_id: id,
+            name: debit.name,
+            amount: debit.amount,
+            category: debit.category,
+            is_available: false,
+          },
+          { onConflict: "month_id,direct_debit_id" },
+        );
+        if (versionError) throw versionError;
+
+        const { error: statusError } = await supabase
+          .from("direct_debit_month_statuses")
+          .delete()
+          .eq("direct_debit_id", id)
+          .in("month_id", affectedMonthIds);
+        if (statusError) throw statusError;
+
+        if (futureOpenMonthIds.length > 0) {
+          const { error: versionDeleteError } = await supabase
+            .from("direct_debit_versions")
+            .delete()
+            .eq("direct_debit_id", id)
+            .in("month_id", futureOpenMonthIds);
+          if (versionDeleteError) throw versionDeleteError;
+        }
+        setDeleteDraft(null);
+      });
+      return;
+    }
+
     await withSave(async () => {
       const { error } = await supabase.from(table).delete().eq("id", id);
       if (error) throw error;
@@ -513,17 +613,63 @@ export function FinanceApp({ view }: { view: View }) {
   }
 
   async function saveDebit(formData: FormData) {
+    const month = requireOpenMonth();
+    const name = String(formData.get("name") || "").trim();
+    const amount = Number(formData.get("amount") || 0);
+    const category = String(formData.get("category") || "Other");
+    if (!name || !Number.isFinite(amount) || amount < 0) {
+      setMessage("Enter a valid direct debit name and amount.");
+      return;
+    }
+
     await withSave(async () => {
-      const payload = {
-        name: String(formData.get("name") || ""),
-        amount: Number(formData.get("amount") || 0),
-        category: String(formData.get("category") || "Other"),
-        is_active: formData.get("is_active") === "on",
-      };
-      const result = editingDebit
-        ? await supabase.from("direct_debits").update(payload).eq("id", editingDebit.id)
-        : await supabase.from("direct_debits").insert(payload);
-      if (result.error) throw result.error;
+      let directDebitId = editingDebit?.id;
+      let createdNewDebit = false;
+      const futureOpenMonthIds = directDebitId
+        ? months
+            .filter((item) => item.status === "open" && item.month_start > month.month_start)
+            .map((item) => item.id)
+        : [];
+
+      if (!directDebitId) {
+        const { data: createdDebit, error: debitError } = await supabase
+          .from("direct_debits")
+          .insert({ name, amount, category, is_active: true })
+          .select("*")
+          .single();
+        if (debitError || !createdDebit) {
+          throw debitError ?? new Error("Could not create the direct debit.");
+        }
+        directDebitId = (createdDebit as DirectDebit).id;
+        createdNewDebit = true;
+      }
+
+      const { error: versionError } = await supabase.from("direct_debit_versions").upsert(
+        {
+          month_id: month.id,
+          direct_debit_id: directDebitId,
+          name,
+          amount,
+          category,
+          is_available: true,
+        },
+        { onConflict: "month_id,direct_debit_id" },
+      );
+      if (versionError) {
+        if (createdNewDebit) {
+          await supabase.from("direct_debits").delete().eq("id", directDebitId);
+        }
+        throw versionError;
+      }
+
+      if (futureOpenMonthIds.length > 0) {
+        const { error: futureVersionError } = await supabase
+          .from("direct_debit_versions")
+          .delete()
+          .eq("direct_debit_id", directDebitId)
+          .in("month_id", futureOpenMonthIds);
+        if (futureVersionError) throw futureVersionError;
+      }
       setEditingDebit(null);
     });
   }
@@ -542,13 +688,6 @@ export function FinanceApp({ view }: { view: View }) {
           { onConflict: "month_id,direct_debit_id" },
         );
         if (error) throw error;
-        if (nextEnabled && !debit.is_active) {
-          const { error: debitError } = await supabase
-            .from("direct_debits")
-            .update({ is_active: true })
-            .eq("id", debit.id);
-          if (debitError) throw debitError;
-        }
         return;
       }
 
@@ -665,9 +804,15 @@ export function FinanceApp({ view }: { view: View }) {
         const monthSavings = savings
           .filter((saving) => saving.month_id === month.id)
           .reduce((sum, saving) => sum + Number(saving.amount), 0);
+        const monthDirectDebits = resolveDirectDebitsForMonth(
+          month,
+          months,
+          directDebits,
+          directDebitVersions,
+        );
         const debitTotal =
           summary?.total_direct_debits ??
-          directDebits
+          monthDirectDebits
             .filter((debit) => isDebitEnabledForMonth(debit, month))
             .reduce((sum, debit) => sum + Number(debit.amount), 0);
         const savingsTotal = summary?.total_savings ?? monthSavings;
@@ -680,7 +825,7 @@ export function FinanceApp({ view }: { view: View }) {
           budget: totalBudget,
         };
       });
-  }, [budgets, debitMonthStatuses, directDebits, expenses, income, months, savings, summaries]);
+  }, [budgets, debitMonthStatuses, directDebitVersions, directDebits, expenses, income, months, savings, summaries]);
 
   if (loading) {
     return (
@@ -722,7 +867,7 @@ export function FinanceApp({ view }: { view: View }) {
           totals={totals}
           expenses={selectedExpenses}
           savings={selectedSavings}
-          debits={directDebits}
+          debits={selectedDirectDebits}
           income={selectedIncome}
           creditCardTotals={selectedCreditCards}
           budget={selectedBudget}
@@ -755,10 +900,10 @@ export function FinanceApp({ view }: { view: View }) {
 
       {view === "direct-debits" ? (
         <DirectDebitsView
-          debits={directDebits}
+          debits={selectedDirectDebits}
           activeTotal={totals.directDebitsTotal}
           editing={editingDebit}
-          disabled={saving}
+          disabled={saving || isClosed}
           monthlyMode={monthlyDebitStatusMode}
           isDebitEnabled={isDebitEnabledForMonth}
           onSave={saveDebit}
@@ -777,7 +922,7 @@ export function FinanceApp({ view }: { view: View }) {
           expenses={expenses}
           savings={savings}
           getDirectDebitTotal={(month) =>
-            directDebits
+            resolveDirectDebitsForMonth(month, months, directDebits, directDebitVersions)
               .filter((debit) => isDebitEnabledForMonth(debit, month))
               .reduce((sum, debit) => sum + Number(debit.amount), 0)
           }
@@ -856,6 +1001,12 @@ export function FinanceApp({ view }: { view: View }) {
         <DeleteDialog
           saving={saving}
           label={deleteLabel(deleteDraft.table)}
+          description={
+            deleteDraft.table === "direct_debits"
+              ? "This keeps previous months unchanged and removes the direct debit from this month and future open months."
+              : undefined
+          }
+          confirmLabel={deleteDraft.table === "direct_debits" ? "Remove From This Month" : undefined}
           onCancel={() => setDeleteDraft(null)}
           onConfirm={deleteRow}
         />
@@ -1272,13 +1423,9 @@ function DirectDebitsView({
           <TextField name="name" label="Name" defaultValue={editing?.name} disabled={disabled} />
           <NumberField name="amount" label="Amount" defaultValue={editing?.amount ?? 0} disabled={disabled} />
           <CategoryField defaultValue={editing?.category} disabled={disabled} />
-          <label className="flex items-center gap-3 rounded-[8px] border border-white/10 bg-white/6 p-3 text-sm font-bold text-white/78">
-            <input type="checkbox" name="is_active" defaultChecked={editing?.is_active ?? true} disabled={disabled} />
-            Keep in recurring list
-          </label>
           <button className="btn btn-primary" disabled={disabled}>{editing ? "Save Direct Debit" : "Add Direct Debit"}</button>
           {editing ? (
-            <button type="button" className="btn btn-secondary" onClick={onCancelEdit}>Cancel Edit</button>
+            <button type="button" className="btn btn-secondary" onClick={onCancelEdit} disabled={disabled}>Cancel Edit</button>
           ) : null}
         </form>
       </FormCard>
@@ -1299,13 +1446,13 @@ function DirectDebitsView({
             <div key={debit.id} className="grid gap-3 rounded-[8px] border border-white/10 bg-white/6 p-3 md:grid-cols-[1fr_auto] md:items-center">
               <RecordLine title={debit.name} meta={`${debit.category} - ${enabled ? "Active" : "Inactive"}`} amount={debit.amount} muted={!enabled} />
               <div className="flex flex-wrap gap-2">
-                <button className="btn btn-secondary" onClick={() => onToggle(debit)}>
+                <button className="btn btn-secondary" onClick={() => onToggle(debit)} disabled={disabled}>
                   {enabled ? "Disable" : "Enable"}
                 </button>
-                <button className="btn btn-secondary" onClick={() => onEdit(debit)} aria-label="Edit direct debit">
+                <button className="btn btn-secondary" onClick={() => onEdit(debit)} aria-label="Edit direct debit" disabled={disabled}>
                   <Edit3 className="h-4 w-4" aria-hidden="true" />
                 </button>
-                <button className="btn btn-danger" onClick={() => onDelete(debit.id)} aria-label="Delete direct debit">
+                <button className="btn btn-danger" onClick={() => onDelete(debit.id)} aria-label="Delete direct debit" disabled={disabled}>
                   <Trash2 className="h-4 w-4" aria-hidden="true" />
                 </button>
               </div>
@@ -1606,11 +1753,15 @@ function SavingDialog({
 
 function DeleteDialog({
   label,
+  description,
+  confirmLabel,
   saving,
   onCancel,
   onConfirm,
 }: {
   label: string;
+  description?: string;
+  confirmLabel?: string;
   saving: boolean;
   onCancel: () => void;
   onConfirm: () => void;
@@ -1623,14 +1774,14 @@ function DeleteDialog({
         </p>
         <h2 className="mt-2 text-2xl font-black text-white">Delete {label}?</h2>
         <p className="mt-2 text-sm font-semibold leading-6 text-white/58">
-          This will permanently remove this {label.toLowerCase()} from the database.
+          {description ?? `This will permanently remove this ${label.toLowerCase()} from the database.`}
         </p>
         <div className="mt-6 flex flex-col gap-3 sm:flex-row sm:justify-end">
           <button type="button" className="btn btn-secondary" onClick={onCancel} disabled={saving}>
             Cancel
           </button>
           <button className="btn btn-danger" onClick={onConfirm} disabled={saving}>
-            {saving ? "Deleting..." : "Delete"}
+            {saving ? "Saving..." : (confirmLabel ?? "Delete")}
           </button>
         </div>
       </div>

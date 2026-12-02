@@ -73,6 +73,30 @@ begin
     ('Gym', 58, 'Health', false, seed_actor_id)
   on conflict do nothing;
 
+  insert into public.direct_debit_versions (
+    month_id,
+    direct_debit_id,
+    name,
+    amount,
+    category,
+    is_available,
+    created_by
+  )
+  select
+    jan_id,
+    debit.id,
+    debit.name,
+    debit.amount,
+    debit.category,
+    true,
+    seed_actor_id
+  from public.direct_debits debit
+  where not exists (
+    select 1
+    from public.direct_debit_versions version
+    where version.direct_debit_id = debit.id
+  );
+
   insert into public.additional_income (month_id, title, amount, date, notes, created_by)
   values
     (feb_id, 'Cashback', 32.50, '2026-02-06', 'Card reward', seed_actor_id),

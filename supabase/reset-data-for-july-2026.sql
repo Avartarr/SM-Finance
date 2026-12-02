@@ -8,6 +8,7 @@ truncate table
   public.savings,
   public.expenses,
   public.direct_debit_month_statuses,
+  public.direct_debit_versions,
   public.additional_income,
   public.budgets,
   public.months,
